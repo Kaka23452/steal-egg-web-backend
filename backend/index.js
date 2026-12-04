@@ -9,6 +9,14 @@
  * stocks, processed_messages
  *
  * Do not put Discord bot tokens or database credentials in frontend HTML.
+ *
+ * FIXES (2026-12-04):
+ * 1. loadSpawnEvents() is now called in start() — previously it was defined
+ *    but never invoked, so spawn-events.json was written but never read and
+ *    recentEvents started empty after every restart (no SSE replay).
+ * 2. WORLD_EVENT check now only runs when the payload has NO valid tier+egg.
+ *    Previously a spawn whose text mentioned "butterfly bloom"/"tidal surge"
+ *    was misclassified as a world event and never broadcast as a spawn.
  */
 
 require('dotenv').config();
@@ -1068,28 +1076,37 @@ app.post('/api/bot-webhook', async (req, res) => {
     }
   }
   // WORLD_EVENT_PATCH_V1 — world events ko tier/eggName wale check se pehle pakdo
+  // [FIX] Pehle check karo ki payload me valid tier+egg hai ya nahi. Agar hai
+  // to ye SPAWN hai, world event nahi — chahe uske text me "butterfly bloom"
+  // ya "tidal surge" word ho. Pehle ye check text par chalta tha, isliye koi
+  // spawn jiske message me world-event ka naam ho, spawn ki jagah world event
+  // banke kho jata tha aur box me nahi dikhta tha.
   {
-    const worldTextParts = [];
-    const wt = payload.content || payload.rawMessage || payload.text || payload.description || payload.message;
-    if (typeof wt === 'string' && wt) worldTextParts.push(wt);
-    const embList = payload.embeds || body.embeds;
-    if (Array.isArray(embList)) {
-      for (const emb of embList) {
-        if (!emb) continue;
-        if (typeof emb.title === 'string' && emb.title) worldTextParts.push(emb.title);
-        if (typeof emb.description === 'string' && emb.description) worldTextParts.push(emb.description);
-        if (Array.isArray(emb.fields)) for (const f of emb.fields) if (f && typeof f.value === 'string') worldTextParts.push((f.name || '') + ': ' + f.value);
+    const hasSpawnTierEgg = normalizeTier(payload.tier || payload.rarity) &&
+      str(payload.eggName || payload.egg_name || payload.egg);
+    if (!hasSpawnTierEgg) {
+      const worldTextParts = [];
+      const wt = payload.content || payload.rawMessage || payload.text || payload.description || payload.message;
+      if (typeof wt === 'string' && wt) worldTextParts.push(wt);
+      const embList = payload.embeds || body.embeds;
+      if (Array.isArray(embList)) {
+        for (const emb of embList) {
+          if (!emb) continue;
+          if (typeof emb.title === 'string' && emb.title) worldTextParts.push(emb.title);
+          if (typeof emb.description === 'string' && emb.description) worldTextParts.push(emb.description);
+          if (Array.isArray(emb.fields)) for (const f of emb.fields) if (f && typeof f.value === 'string') worldTextParts.push((f.name || '') + ': ' + f.value);
+        }
       }
-    }
-    const worldText = worldTextParts.join('\n');
-    const worldKind = /butterfly\s*bloom/i.test(worldText) ? 'butterfly' : (/tidal\s*surge/i.test(worldText) ? 'tidal' : null);
-    if (worldKind) {
-      const worldEvent = publishWorldEvent(worldKind, worldText, payload);
-      if (messageId) {
-        seenMessageIds.add(messageId);
-        if (seenMessageIds.size > 5000) seenMessageIds.delete(seenMessageIds.values().next().value);
+      const worldText = worldTextParts.join('\n');
+      const worldKind = /butterfly\s*bloom/i.test(worldText) ? 'butterfly' : (/tidal\s*surge/i.test(worldText) ? 'tidal' : null);
+      if (worldKind) {
+        const worldEvent = publishWorldEvent(worldKind, worldText, payload);
+        if (messageId) {
+          seenMessageIds.add(messageId);
+          if (seenMessageIds.size > 5000) seenMessageIds.delete(seenMessageIds.values().next().value);
+        }
+        return res.json({ success: true, event: worldEvent });
       }
-      return res.json({ success: true, event: worldEvent });
     }
   }
   // STOCK_PERSISTENCE_PATCH_V1
@@ -1230,6 +1247,7 @@ app.post('/api/bot-webhook', async (req, res) => {
   });
 });
 
+
 /* -------------------- CONFIG / SPAWN EVENTS -------------------- */
 
 
@@ -1351,6 +1369,13 @@ app.use((error, req, res, next) => {
 
 async function start() {
   try {
+    // [FIX] Load recent spawn events from disk BEFORE listening. Previously
+    // loadSpawnEvents() was defined but never called, so spawn-events.json
+    // was written on every spawn but never read back — after a restart
+    // recentEvents started empty and new SSE clients got no replay.
+    loadSpawnEvents();
+    console.log(`[Spawn store] Loaded ${recentEvents.length} recent events`);
+
     pool = createDatabasePool();
 
     if (pool) {
