@@ -77,12 +77,19 @@ const DISCORD_CHANNEL_ID = process.env.DISCORD_CHANNEL_ID || '';
 // [DISCORD MERGE] Same token + channels the old Wispbyte bot used.
 const DISCORD_BOT_TOKEN = process.env.DISCORD_BOT_TOKEN || '';
 const DISCORD_TARGET_CHANNEL_ID =
-  process.env.TARGET_CHANNEL_ID || '1481988218084917381';
+  process.env.TARGET_CHANNEL_ID || '1481988219028508673';
+// [FIX 2026-12-06] 1481988218084917381 SRblox ka SERVER ID hai, channel nahi —
+// embedded bot ko isse "Unknown Channel" aata hai (Wispbyte bot me bhi yehi
+// bug tha, wahan EXCLUDED_CHANNEL_ID se fix hua). Sirf asli spawn channel
+// 1481988219028508673 watch karo.
+const DISCORD_EXCLUDED_CHANNEL_ID = '1481988218084917381';
 const DISCORD_ALLOWED_CHANNEL_IDS = new Set([
   DISCORD_TARGET_CHANNEL_ID,
-  '1481988218084917381',
   '1481988219028508673',
-].filter(Boolean));
+].filter(Boolean).filter(id => id !== DISCORD_EXCLUDED_CHANNEL_ID));
+// [FIX 2026-12-06] Embedded catch-up bhi sirf last 60 min recover kare
+// (Wispbyte bot jaisa) — warna ghante purane spawns box ko flood kar denge.
+const DISCORD_CATCHUP_MAX_AGE_MS = 60 * 60 * 1000;
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const SPAWN_STORE =
@@ -1347,10 +1354,24 @@ function discordParseSpawnMessage(message) {
   const messageTimestamp = message.createdAt instanceof Date
     ? message.createdAt.toISOString()
     : new Date().toISOString();
-  const ageMs = discordParseAgeMs(spawned);
-  const spawnTimeMs = ageMs === null
-    ? Date.parse(messageTimestamp)
-    : Date.parse(messageTimestamp) - ageMs;
+  // [FIX 2026-12-06] Spawn time = Discord <t:...> timestamp, seedha.
+  // Pehle bot "Spawned: 5 minutes ago" text ko parse karke message time se
+  // ghata kar spawn time nikaalta tha — lekin wo text round hota hai aur
+  // message aksar spawn ke ~1 min baad post hota hai, isliye overlay ka
+  // timer Discord se ~1 min peeche rehta tha (Discord 5m ago, overlay 4m ago).
+  // <t:1796495105:R> me spawn ka EXACT Unix time hota hai — use seedha lo.
+  // Agar <t:...> na mile to purana tareeka (age parse / message time) fallback.
+  const discordTs = (spawned && spawned.match(/<t:(\d{9,12})(?::[tTdDfFR])?>/)) ||
+                    text.match(/<t:(\d{9,12})(?::[tTdDfFR])?>/);
+  let spawnTimeMs;
+  if (discordTs) {
+    spawnTimeMs = Number(discordTs[1]) * 1000;
+  } else {
+    const ageMs = discordParseAgeMs(spawned);
+    spawnTimeMs = ageMs === null
+      ? Date.parse(messageTimestamp)
+      : Date.parse(messageTimestamp) - ageMs;
+  }
   const spawnTimestamp = new Date(spawnTimeMs).toISOString();
   return {
     type: 'SPAWN',
@@ -1379,6 +1400,14 @@ function discordParseWorldEventMessage(message) {
     ? 'butterfly'
     : (/tidal\s*surge/i.test(text) ? 'tidal' : null);
   if (!kind) return null;
+  // [FIX 2026-12-06] World event ka time bhi <t:...> se lo (spawn jaisa,
+  // Wispbyte bot jaisa). Pehle message time use hota tha — message late
+  // post ho to TIDAL SURGE card ka timer bhi ~1 min peeche rehta tha.
+  const discordTs = text.match(/<t:(\d{9,12})(?::[tTdDfFR])?>/);
+  const eventTimeMs = discordTs
+    ? Number(discordTs[1]) * 1000
+    : (message.createdTimestamp || Date.now());
+  const eventTimestamp = new Date(eventTimeMs).toISOString();
   return {
     type: 'WORLD_EVENT',
     kind,
@@ -1386,9 +1415,9 @@ function discordParseWorldEventMessage(message) {
     content: text,
     rawMessage: text,
     description: text,
-    timestamp: message.createdAt instanceof Date
-      ? message.createdAt.toISOString()
-      : new Date().toISOString(),
+    timestamp: eventTimestamp,
+    spawnedAt: eventTimestamp,
+    time: eventTimeMs,
     source: 'Discord',
     messageId: message.id,
     channelId: message.channelId,
@@ -1442,6 +1471,21 @@ function persistDedupInBackground(messageId) {
 
 let discordClient = null;
 
+// [FIX 2026-12-06] Multi-embed (Wispbyte bot jaisa): ek Discord message me
+// kayi spawns ho sakte hain (Aurora Stag + Cosmic Dragon, embeds=2). Virtual
+// message ek embed ko lapet ta hai taaki parser bina badle har embed par chale.
+function discordMakeVirtualMessage(message, embed) {
+  return {
+    id: message.id,
+    channelId: message.channelId,
+    author: message.author,
+    content: message.content,
+    embeds: [embed],
+    createdTimestamp: message.createdTimestamp,
+    createdAt: message.createdAt,
+  };
+}
+
 async function handleDiscordMessage(message) {
   try {
     if (!DISCORD_ALLOWED_CHANNEL_IDS.has(message.channelId)) return;
@@ -1469,49 +1513,73 @@ async function handleDiscordMessage(message) {
       return;
     }
 
-    const payload = discordParseSpawnMessage(message);
-    if (!payload) {
+    // [FIX 2026-12-06] Parse EVERY embed (Wispbyte bot jaisa) — ek message
+    // me kayi spawns ho sakte hain. Pehle sirf pehla embed parse hota tha,
+    // isliye 2nd/3rd spawn (Cosmic Dragon) silently drop ho jata tha.
+    const embeds = message.embeds ?? [];
+    const spawns = [];
+    if (embeds.length === 0) {
+      const single = discordParseSpawnMessage(message);
+      if (single) spawns.push(single);
+    } else {
+      for (let i = 0; i < embeds.length; i++) {
+        const single = discordParseSpawnMessage(discordMakeVirtualMessage(message, embeds[i]));
+        if (single) {
+          single._embedIndex = i;
+          spawns.push(single);
+        }
+      }
+    }
+    if (spawns.length === 0) {
       console.log(`[SKIPPED] No valid Secret/Divine/Eternal spawn alert detected. messageId=${messageId}`);
       return;
     }
+    // Ek message ke kayi spawns ko alag messageId do (":index" suffix),
+    // warna backend dedup 2nd+ ko duplicate samajh kar rok dega.
+    const multi = spawns.length > 1;
+    for (const payload of spawns) {
+      if (multi) payload.messageId = `${messageId}:${payload._embedIndex}`;
+      delete payload._embedIndex;
+      // Dedup: pehle se processed hai to skip karo (har spawn ke liye).
+      if (seenMessageIds.has(payload.messageId)) continue;
 
-    console.log(
-      `[SPAWN DETECTED] Tier=${payload.tier} | Egg=${payload.eggName} | ` +
-      `Pet=${payload.petName} | Location=${payload.location} | Spawned=${payload.spawned}`
-    );
+      console.log(
+        `[SPAWN DETECTED] Tier=${payload.tier} | Egg=${payload.eggName} | ` +
+        `Pet=${payload.petName} | Location=${payload.location} | Spawned=${payload.spawned}`
+      );
 
-    if (messageId) {
-      seenMessageIds.add(messageId);
+      seenMessageIds.add(payload.messageId);
       if (seenMessageIds.size > 5000) seenMessageIds.delete(seenMessageIds.values().next().value);
-    }
 
-    const gatewayMs = Date.now() - (message.createdTimestamp || Date.now());
-    const result = publishSpawn({
-      tier: payload.tier,
-      eggName: payload.eggName,
-      petName: payload.petName,
-      location: payload.location,
-      spawned: payload.spawned,
-      time: payload.spawnedAt || payload.time
-    });
-    if (!result.ok) {
-      if (messageId) seenMessageIds.delete(messageId);
-      console.error('[DISCORD] publishSpawn failed:', result.error);
-      return;
+      const gatewayMs = Date.now() - (message.createdTimestamp || Date.now());
+      const result = publishSpawn({
+        tier: payload.tier,
+        eggName: payload.eggName,
+        petName: payload.petName,
+        location: payload.location,
+        spawned: payload.spawned,
+        time: payload.spawnedAt || payload.time
+      });
+      if (!result.ok) {
+        seenMessageIds.delete(payload.messageId);
+        console.error('[DISCORD] publishSpawn failed:', result.error);
+        continue;
+      }
+      const totalMs = Date.now() - (message.createdTimestamp || Date.now());
+      console.log(
+        `[DISCORD FAST] ${result.event.tier} ${result.event.eggName} broadcast in ${totalMs}ms ` +
+        `(gateway ${gatewayMs}ms) | messageId=${payload.messageId}`
+      );
+      persistSpawnInBackground(
+        payload.messageId,
+        result.event.tier,
+        result.event.eggName,
+        result.event.petName,
+        result.event.location,
+        payload.time
+      );
     }
-    const totalMs = Date.now() - (message.createdTimestamp || Date.now());
-    console.log(
-      `[DISCORD FAST] ${result.event.tier} ${result.event.eggName} broadcast in ${totalMs}ms ` +
-      `(gateway ${gatewayMs}ms) | messageId=${messageId}`
-    );
-    persistSpawnInBackground(
-      messageId,
-      result.event.tier,
-      result.event.eggName,
-      result.event.petName,
-      result.event.location,
-      payload.time
-    );
+    return;
   } catch (error) {
     console.error('[DISCORD HANDLER ERROR]', error.message);
   }
@@ -1541,16 +1609,21 @@ async function startDiscordClient() {
     console.log('[Discord] Embedded mode — spawns go straight to SSE (no webhook hop).');
     // Startup catch-up: reprocess the last 50 messages so downtime spawns
     // are not lost. Dedup (seenMessageIds, preloaded from DB) makes it safe.
+    // [FIX 2026-12-06] Sirf last 60 min (Wispbyte bot jaisa) — ghante purane
+    // spawns box ko flood karke recent spawns ko push out kar dete hain.
     for (const channelId of DISCORD_ALLOWED_CHANNEL_IDS) {
       try {
         const channel = await discordClient.channels.fetch(channelId);
         if (!channel || !channel.isTextBased || !channel.isTextBased()) continue;
         const fetched = await channel.messages.fetch({ limit: 50 });
         const sorted = [...fetched.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+        const cutoff = Date.now() - DISCORD_CATCHUP_MAX_AGE_MS;
+        let skippedStale = 0;
         for (const msg of sorted) {
+          if ((msg.createdTimestamp || 0) < cutoff) { skippedStale++; continue; }
           await handleDiscordMessage(msg);
         }
-        console.log(`[Discord CATCH-UP] Processed ${sorted.length} recent messages from ${channelId}`);
+        console.log(`[Discord CATCH-UP] Processed ${sorted.length - skippedStale} recent messages from ${channelId} (skipped ${skippedStale} older than 60m)`);
       } catch (error) {
         console.error(`[Discord CATCH-UP] Failed for channel ${channelId}:`, error.message);
       }
