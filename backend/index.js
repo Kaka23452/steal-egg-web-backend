@@ -17,6 +17,26 @@
  * 2. WORLD_EVENT check now only runs when the payload has NO valid tier+egg.
  *    Previously a spawn whose text mentioned "butterfly bloom"/"tidal surge"
  *    was misclassified as a world event and never broadcast as a spawn.
+ *
+ * SPEED FIX (2026-12-05): The webhook handler used to broadcast the SSE
+ * event only AFTER two awaited DB round-trips (processed_messages +
+ * stocks), so every spawn reached the overlay 0.5-2s late. Now the SSE
+ * broadcast happens FIRST (milliseconds after the webhook arrives) and
+ * the DB inserts run in the background after the response. Dedup is done
+ * in-memory (seenMessageIds, preloaded from DB on startup) so no DB
+ * round-trip is needed before broadcast.
+ *
+ * DISCORD MERGE / SPEED FIX 2 (2026-12-05): End-to-end latency was ~60s
+ * (Discord message -> overlay card), target is ~2s. The slow hop was the
+ * separate Wispbyte bot on a free host (FREE-EU-RQ-01) + the webhook HTTP
+ * round-trip. The Discord client is now EMBEDDED in this backend: when
+ * DISCORD_BOT_TOKEN is set, the backend itself connects to Discord's
+ * gateway, parses spawn messages (same parser as the old bot) and calls
+ * publishSpawn IN-PROCESS — no separate bot, no webhook hop. The old
+ * Wispbyte bot must be STOPPED to avoid duplicates (the in-memory dedup
+ * also guards against double-broadcast). The /api/bot-webhook endpoint
+ * is kept for backward compatibility. Requires `npm install discord.js`.
+ * Each spawn logs [DISCORD FAST] with the true Discord->broadcast time.
  */
 
 require('dotenv').config();
@@ -30,6 +50,21 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
+// [DISCORD MERGE] discord.js is optional — the backend still runs (webhook
+// mode) without it. Install with `npm install discord.js` to enable the
+// embedded Discord bot.
+let DiscordClient = null;
+let DiscordGatewayIntentBits = null;
+let DiscordPartials = null;
+try {
+  const dj = require('discord.js');
+  DiscordClient = dj.Client;
+  DiscordGatewayIntentBits = dj.GatewayIntentBits;
+  DiscordPartials = dj.Partials;
+} catch (e) {
+  // discord.js not installed — embedded bot disabled, webhook still works.
+}
+
 const app = express();
 
 const PORT = Number(process.env.PORT || 4000);
@@ -38,6 +73,16 @@ const MASTER_USERNAME = process.env.MASTER_USERNAME || '';
 const MASTER_PASSWORD = process.env.MASTER_PASSWORD || '';
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || '';
 const DISCORD_CHANNEL_ID = process.env.DISCORD_CHANNEL_ID || '';
+
+// [DISCORD MERGE] Same token + channels the old Wispbyte bot used.
+const DISCORD_BOT_TOKEN = process.env.DISCORD_BOT_TOKEN || '';
+const DISCORD_TARGET_CHANNEL_ID =
+  process.env.TARGET_CHANNEL_ID || '1481988218084917381';
+const DISCORD_ALLOWED_CHANNEL_IDS = new Set([
+  DISCORD_TARGET_CHANNEL_ID,
+  '1481988218084917381',
+  '1481988219028508673',
+].filter(Boolean));
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const SPAWN_STORE =
@@ -313,6 +358,26 @@ function loadSpawnEvents() {
     }
   } catch (error) {
     console.error('[Spawn store load]', error.message);
+  }
+}
+
+async function preloadSeenMessageIds() {
+  // [SPEED FIX] Load recent processed messageIds into memory so the
+  // webhook handler can dedup WITHOUT a DB round-trip before broadcast.
+  // The bot's restart catch-up re-sends the last 50 messages; preloading
+  // 1000 covers that window.
+  if (!pool || !databaseConnected) return;
+  try {
+    const [rows] = await pool.execute(
+      'SELECT message_id FROM processed_messages ORDER BY processed_at DESC LIMIT 1000'
+    );
+    let n = 0;
+    for (const r of rows) {
+      if (r.message_id) { seenMessageIds.add(String(r.message_id)); n++; }
+    }
+    console.log(`[Dedup] Preloaded ${n} recent messageIds into memory`);
+  } catch (error) {
+    console.error('[Dedup preload]', error.message);
   }
 }
 
@@ -1029,7 +1094,488 @@ app.get('/api/bot-webhook', (req, res) => {
   });
 });
 
+/* ==================== DISCORD BOT (embedded) ====================
+ * [DISCORD MERGE] The Discord client now runs INSIDE this backend, so a
+ * spawn goes Discord -> backend (in-process publishSpawn) -> SSE, with no
+ * separate Wispbyte bot and no webhook HTTP hop. This is what removes the
+ * ~60s end-to-end delay (the slow hop was the free bot host + webhook).
+ * Parser is ported verbatim from the old steal-egg-bot so SenZ V2 messages
+ * are parsed identically. Requires discord.js + DISCORD_BOT_TOKEN.
+ * Stop the old Wispbyte bot after deploying this (dedup also guards).
+ */
+
+function discordClean(value) {
+  return String(value ?? '')
+    .replace(/<a?:\w+:\d+>/g, ' ')
+    .replace(/<@!?\d+>|<@&\d+>|<#\d+>/g, ' ')
+    .replace(/<https?:\/\/[^ >]+>/gi, ' ')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map(line => line
+      .replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/g, '$1')
+      .replace(/^\s*>\s?/g, '')
+      .replace(/^\s*[-•]\s*/, '')
+      .replace(/\*\*/g, '')
+      .replace(/__/g, '')
+      .replace(/`/g, '')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .trim()
+    )
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+}
+
+function discordAddText(lines, value) {
+  if (value === undefined || value === null) return;
+  if (Array.isArray(value)) {
+    for (const item of value) discordAddText(lines, item);
+    return;
+  }
+  if (typeof value === 'object') {
+    if (value.name) discordAddText(lines, value.name);
+    if (value.value) discordAddText(lines, value.value);
+    if (value.title) discordAddText(lines, value.title);
+    if (value.description) discordAddText(lines, value.description);
+    return;
+  }
+  const text = discordClean(value);
+  if (text) lines.push(text);
+}
+
+function discordGetMessageText(message) {
+  const lines = [];
+  discordAddText(lines, message.content);
+  for (const embed of message.embeds ?? []) {
+    discordAddText(lines, embed.title);
+    discordAddText(lines, embed.description);
+    discordAddText(lines, embed.author?.name);
+    discordAddText(lines, embed.footer?.text);
+    for (const field of embed.fields ?? []) {
+      if (field.name && field.value !== undefined && field.value !== null) {
+        discordAddText(lines, `${field.name}: ${field.value}`);
+      } else {
+        if (field.name) discordAddText(lines, field.name);
+        if (field.value) discordAddText(lines, field.value);
+      }
+    }
+  }
+  return lines.join('\n').trim();
+}
+
+function discordNormalizeFieldLabel(value) {
+  return discordClean(value)
+    .replace(/[*_`]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function discordValidValue(value) {
+  return Boolean(value) &&
+    !/^(unknown|none|n\/a|na|yes|no|true|false|spawned|egg spawned|successfully|not reported)$/i
+      .test(String(value).trim());
+}
+
+function discordFindEmbedFieldValue(message, labels) {
+  const wanted = new Set(labels.map(discordNormalizeFieldLabel));
+  for (const embed of message.embeds ?? []) {
+    for (const field of embed.fields ?? []) {
+      if (!wanted.has(discordNormalizeFieldLabel(field.name))) continue;
+      const value = discordClean(field.value).replace(/\n/g, ' ').trim();
+      if (discordValidValue(value)) return value;
+    }
+  }
+  return '';
+}
+
+function discordFindLabelValue(text, labels) {
+  const escaped = labels.map(label =>
+    label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  );
+  const pattern = new RegExp(
+    '^\\s*[^A-Za-z0-9\\n]*?(?:' + escaped.join('|') +
+    ')\\s*[:：\\-–—]\\s*(.*?)\\s*$',
+    'im'
+  );
+  const match = String(text || '').match(pattern);
+  return match ? discordClean(match[1]).replace(/\n/g, ' ').trim() : '';
+}
+
+function discordFindSpawnLabel(message, text, labels) {
+  return discordFindEmbedFieldValue(message, labels) ||
+    discordFindLabelValue(text, labels);
+}
+
+const DISCORD_TIERS = ['Secret', 'Divine', 'Eternal'];
+
+function discordFindTier(text) {
+  const labeled = discordFindLabelValue(text, ['Tier', 'Rarity']);
+  if (labeled) {
+    const match = DISCORD_TIERS.find(
+      tier => tier.toLowerCase() === labeled.toLowerCase()
+    );
+    if (match) return match;
+  }
+  // Tier heading is NOT anchored to line start — an emoji/prefix title
+  // (e.g. "🥚 Divine Egg Spawned!!") still matches.
+  const heading = String(text || '').match(
+    /\b(Secret|Divine|Eternal)\s+Egg\s+(?:Spawned|Spawn)\b/i
+  );
+  if (heading) {
+    return DISCORD_TIERS.find(
+      tier => tier.toLowerCase() === heading[1].toLowerCase()
+    ) || 'Unknown';
+  }
+  const standalone = String(text || '').match(
+    /^\s*(Secret|Divine|Eternal)\s*$/im
+  );
+  if (standalone) {
+    return DISCORD_TIERS.find(
+      tier => tier.toLowerCase() === standalone[1].toLowerCase()
+    ) || 'Unknown';
+  }
+  return 'Unknown';
+}
+
+function discordFindEggName(message, text) {
+  const labeled = discordFindSpawnLabel(message, text, [
+    'Egg Name', 'Spawned Egg', 'Egg Item', 'Egg',
+  ]);
+  if (discordValidValue(labeled)) return labeled;
+  const heading = String(text || '').match(
+    /^\s*(?:(?:Secret|Divine|Eternal)\s+)?Egg\s+(?:Spawned|Spawn)\s*[:：\-–—]\s*(.+?)\s*$/im
+  );
+  if (heading && discordValidValue(discordClean(heading[1]))) {
+    return discordClean(heading[1]).replace(/\n/g, ' ');
+  }
+  return '';
+}
+
+function discordFindPetName(message, text, eggName) {
+  const labeled = discordFindSpawnLabel(message, text, [
+    'Pet Name', 'Spawned Pet', 'Creature Name', 'Creature', 'Pet',
+  ]);
+  return discordValidValue(labeled) ? labeled : eggName;
+}
+
+function discordResolveSpawnLocation(value, rawText) {
+  const supplied = discordClean(value);
+  if (!supplied ||
+      /^(unknown|none|n\/?a|na|not reported|location not reported|biome not reported)$/i.test(supplied)) {
+    return 'Unknown';
+  }
+  const key = supplied.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (key.includes('graveyard')) return 'Graveyard';
+  if (key.includes('hauntedswamp')) return 'Haunted Swamp';
+  if (key.includes('abandonedmanor')) return 'Abandoned Manor';
+  const zoneMap = { '1': 'Graveyard', '2': 'Haunted Swamp', '3': 'Abandoned Manor' };
+  const zoneMatch = key.match(
+    /^(?:(?:halloweendimension|halloweenzone|dimensionzone|dimension|zone|area))?([123])$/
+  );
+  const hasEventContext =
+    /halloween|dimension|graveyard|haunted swamp|abandoned manor/i.test(rawText || '');
+  if (zoneMatch && hasEventContext) {
+    return zoneMap[zoneMatch[1]] || 'Unknown';
+  }
+  return supplied;
+}
+
+function discordParseAgeMs(value) {
+  const text = discordClean(value).toLowerCase();
+  if (!text) return null;
+  if (/^(now|just now|a moment ago|less than a minute ago)$/.test(text)) return 0;
+  const match = text.match(
+    /\b(\d+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\s*(?:ago)?\b/i
+  );
+  if (!match) return null;
+  const amount = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  if (/^sec/.test(unit)) return amount * 1000;
+  if (/^min/.test(unit)) return amount * 60 * 1000;
+  if (/^h/.test(unit)) return amount * 60 * 60 * 1000;
+  if (/^d/.test(unit)) return amount * 24 * 60 * 60 * 1000;
+  return null;
+}
+
+function discordIsSetupOrNonSpawnMessage(text) {
+  return /\b(?:now activated here|automatically disabled for this server|set up to receive|setup complete|save configuration|configuration saved|reactivate them|verification qualifications|missing \d+ criteria)\b/i.test(text);
+}
+
+function discordParseSpawnMessage(message) {
+  const text = discordGetMessageText(message);
+  if (!text) return null;
+  if (discordIsSetupOrNonSpawnMessage(text)) {
+    console.log(`[SKIPPED] Setup/configuration message, not a spawn. messageId=${message.id}`);
+    return null;
+  }
+  const hasSpawnContext =
+    /\b(?:spawned|spawn)\b/i.test(text) &&
+    /\begg\b/i.test(text);
+  if (!hasSpawnContext) {
+    console.log(`[SKIPPED] No spawn context (needs 'spawn' + 'egg'). messageId=${message.id} text=${JSON.stringify(text.slice(0, 200))}`);
+    return null;
+  }
+  const tier = discordFindTier(text);
+  if (!DISCORD_TIERS.includes(tier)) {
+    console.log(`[SKIPPED] No supported Secret/Divine/Eternal tier. messageId=${message.id} text=${JSON.stringify(text.slice(0, 200))}`);
+    return null;
+  }
+  let eggName = discordFindEggName(message, text);
+  const explicitPetName = discordFindSpawnLabel(message, text, [
+    'Pet Name', 'Spawned Pet', 'Creature Name', 'Creature', 'Pet',
+  ]);
+  if (!eggName && discordValidValue(explicitPetName)) {
+    eggName = explicitPetName;
+  }
+  if (!eggName) {
+    console.log(`[SKIPPED] Egg/pet name missing. messageId=${message.id} text=${JSON.stringify(text.slice(0, 200))}`);
+    return null;
+  }
+  const petName = discordFindPetName(message, text, eggName);
+  const extractedLocation = discordFindSpawnLabel(message, text, [
+    'Location', 'Biome', 'Area', 'Spawn Location', 'Spawned In',
+    'Current Location', 'Current Biome', 'Biome Name', 'Location Name',
+    'Map', 'Region', 'Zone', 'Zone Name', 'Spawn Zone',
+    'Dimension Zone', 'Halloween Zone',
+  ]);
+  const location = discordResolveSpawnLocation(extractedLocation, text);
+  const spawned = discordFindSpawnLabel(message, text, [
+    'Spawned At', 'Spawned Ago', 'Spawned', 'Time Since Spawn',
+    'Spawn Age', 'Spawn Time', 'Time',
+  ]) || 'Unknown';
+  const messageTimestamp = message.createdAt instanceof Date
+    ? message.createdAt.toISOString()
+    : new Date().toISOString();
+  const ageMs = discordParseAgeMs(spawned);
+  const spawnTimeMs = ageMs === null
+    ? Date.parse(messageTimestamp)
+    : Date.parse(messageTimestamp) - ageMs;
+  const spawnTimestamp = new Date(spawnTimeMs).toISOString();
+  return {
+    type: 'SPAWN',
+    tier,
+    egg: eggName,
+    eggName,
+    petName,
+    location,
+    biome: location,
+    spawned,
+    timestamp: spawnTimestamp,
+    spawnedAt: spawnTimestamp,
+    messageTimestamp,
+    time: spawnTimeMs,
+    rawMessage: text,
+    source: 'Discord',
+    messageId: message.id,
+    channelId: message.channelId,
+  };
+}
+
+function discordParseWorldEventMessage(message) {
+  const text = discordGetMessageText(message);
+  if (!text) return null;
+  const kind = /butterfly\s*bloom/i.test(text)
+    ? 'butterfly'
+    : (/tidal\s*surge/i.test(text) ? 'tidal' : null);
+  if (!kind) return null;
+  return {
+    type: 'WORLD_EVENT',
+    kind,
+    name: kind === 'butterfly' ? 'BUTTERFLY BLOOM' : 'TIDAL SURGE',
+    content: text,
+    rawMessage: text,
+    description: text,
+    timestamp: message.createdAt instanceof Date
+      ? message.createdAt.toISOString()
+      : new Date().toISOString(),
+    source: 'Discord',
+    messageId: message.id,
+    channelId: message.channelId,
+  };
+}
+
+// Background DB persistence for the embedded bot (fire-and-forget). Same
+// inserts the webhook handler does — the overlay already has the spawn,
+// the DB is only for /api/schedule + dedup across restarts.
+async function persistSpawnInBackground(messageId, tier, eggName, petName, location, spawnTimeMs) {
+  if (!pool || !databaseConnected) return;
+  const sqlDateTime = date => date.toISOString().slice(0, 19).replace('T', ' ');
+  const spawnDate = new Date(spawnTimeMs || Date.now());
+  const spawnedAt = sqlDateTime(spawnDate);
+  const expiresAt = sqlDateTime(new Date(spawnDate.getTime() + 300 * 1000));
+  try {
+    if (messageId) {
+      try {
+        await pool.execute(
+          'INSERT INTO processed_messages (message_id, processed_at) VALUES (?, UTC_TIMESTAMP())',
+          [messageId]
+        );
+      } catch (e) {
+        if (e.code !== 'ER_DUP_ENTRY') console.error('[Webhook dedup bg]', e.message);
+      }
+    }
+    try {
+      await pool.execute(
+        `INSERT INTO stocks
+         (tier, egg_name, pet_name, pet_image_url, location_name,
+          spawned_at, expires_at, source_message_id,
+          created_at, updated_at)
+         VALUES (?, ?, ?, NULL, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())`,
+        [tier, eggName, petName || null, location || null, spawnedAt, expiresAt, messageId || null]
+      );
+    } catch (e) {
+      if (e.code !== 'ER_DUP_ENTRY') console.error('[Stock persistence bg]', e.message);
+    }
+  } catch (e) {
+    console.error('[Webhook bg persist]', e.message);
+  }
+}
+
+function persistDedupInBackground(messageId) {
+  if (!messageId || !pool || !databaseConnected) return;
+  pool.execute(
+    'INSERT INTO processed_messages (message_id, processed_at) VALUES (?, UTC_TIMESTAMP())',
+    [messageId]
+  ).catch(e => { if (e.code !== 'ER_DUP_ENTRY') console.error('[Webhook dedup bg]', e.message); });
+}
+
+let discordClient = null;
+
+async function handleDiscordMessage(message) {
+  try {
+    if (!DISCORD_ALLOWED_CHANNEL_IDS.has(message.channelId)) return;
+    if (message.author?.id === discordClient?.user?.id) return;
+    const messageId = message.id;
+    if (messageId && seenMessageIds.has(messageId)) return; // duplicate
+
+    console.log(
+      `[MESSAGE RECEIVED] channel=${message.channelId} ` +
+      `author=${message.author?.tag ?? 'unknown'} ` +
+      `bot=${message.author?.bot ?? false} ` +
+      `embeds=${message.embeds?.length ?? 0}`
+    );
+
+    const worldPayload = discordParseWorldEventMessage(message);
+    if (worldPayload) {
+      const worldEvent = publishWorldEvent(worldPayload.kind, worldPayload.content, worldPayload);
+      if (messageId) {
+        seenMessageIds.add(messageId);
+        if (seenMessageIds.size > 5000) seenMessageIds.delete(seenMessageIds.values().next().value);
+      }
+      const totalMs = Date.now() - (message.createdTimestamp || Date.now());
+      console.log(`[DISCORD FAST] WORLD_EVENT ${worldEvent.name} broadcast in ${totalMs}ms | messageId=${messageId}`);
+      persistDedupInBackground(messageId);
+      return;
+    }
+
+    const payload = discordParseSpawnMessage(message);
+    if (!payload) {
+      console.log(`[SKIPPED] No valid Secret/Divine/Eternal spawn alert detected. messageId=${messageId}`);
+      return;
+    }
+
+    console.log(
+      `[SPAWN DETECTED] Tier=${payload.tier} | Egg=${payload.eggName} | ` +
+      `Pet=${payload.petName} | Location=${payload.location} | Spawned=${payload.spawned}`
+    );
+
+    if (messageId) {
+      seenMessageIds.add(messageId);
+      if (seenMessageIds.size > 5000) seenMessageIds.delete(seenMessageIds.values().next().value);
+    }
+
+    const gatewayMs = Date.now() - (message.createdTimestamp || Date.now());
+    const result = publishSpawn({
+      tier: payload.tier,
+      eggName: payload.eggName,
+      petName: payload.petName,
+      location: payload.location,
+      spawned: payload.spawned,
+      time: payload.spawnedAt || payload.time
+    });
+    if (!result.ok) {
+      if (messageId) seenMessageIds.delete(messageId);
+      console.error('[DISCORD] publishSpawn failed:', result.error);
+      return;
+    }
+    const totalMs = Date.now() - (message.createdTimestamp || Date.now());
+    console.log(
+      `[DISCORD FAST] ${result.event.tier} ${result.event.eggName} broadcast in ${totalMs}ms ` +
+      `(gateway ${gatewayMs}ms) | messageId=${messageId}`
+    );
+    persistSpawnInBackground(
+      messageId,
+      result.event.tier,
+      result.event.eggName,
+      result.event.petName,
+      result.event.location,
+      payload.time
+    );
+  } catch (error) {
+    console.error('[DISCORD HANDLER ERROR]', error.message);
+  }
+}
+
+async function startDiscordClient() {
+  if (!DISCORD_BOT_TOKEN) {
+    console.log('[Discord] DISCORD_BOT_TOKEN not set — embedded Discord bot disabled (webhook mode only).');
+    return;
+  }
+  if (!DiscordClient) {
+    console.log('[Discord] discord.js not installed — run `npm install discord.js` to enable the embedded bot.');
+    return;
+  }
+  discordClient = new DiscordClient({
+    intents: [
+      DiscordGatewayIntentBits.Guilds,
+      DiscordGatewayIntentBits.GuildMessages,
+      DiscordGatewayIntentBits.MessageContent,
+    ],
+    partials: [DiscordPartials.Channel, DiscordPartials.Message],
+  });
+
+  discordClient.once('ready', async () => {
+    console.log(`[Discord] Logged in as ${discordClient.user.tag}`);
+    console.log('[Discord] Watching allowed channel IDs:', [...DISCORD_ALLOWED_CHANNEL_IDS].join(', '));
+    console.log('[Discord] Embedded mode — spawns go straight to SSE (no webhook hop).');
+    // Startup catch-up: reprocess the last 50 messages so downtime spawns
+    // are not lost. Dedup (seenMessageIds, preloaded from DB) makes it safe.
+    for (const channelId of DISCORD_ALLOWED_CHANNEL_IDS) {
+      try {
+        const channel = await discordClient.channels.fetch(channelId);
+        if (!channel || !channel.isTextBased || !channel.isTextBased()) continue;
+        const fetched = await channel.messages.fetch({ limit: 50 });
+        const sorted = [...fetched.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+        for (const msg of sorted) {
+          await handleDiscordMessage(msg);
+        }
+        console.log(`[Discord CATCH-UP] Processed ${sorted.length} recent messages from ${channelId}`);
+      } catch (error) {
+        console.error(`[Discord CATCH-UP] Failed for channel ${channelId}:`, error.message);
+      }
+    }
+  });
+
+  discordClient.on('messageCreate', handleDiscordMessage);
+  discordClient.on('error', error => {
+    console.error('[DISCORD CLIENT ERROR]', error.message);
+  });
+
+  try {
+    await discordClient.login(DISCORD_BOT_TOKEN);
+  } catch (error) {
+    console.error('[DISCORD LOGIN FAILED] Check DISCORD_BOT_TOKEN.');
+    console.error(error.message);
+    discordClient = null;
+  }
+}
+
+/* ==================== WEBHOOK ==================== */
+
 app.post('/api/bot-webhook', async (req, res) => {
+  // [SPEED FIX] Time the webhook so we can see the broadcast latency in logs.
+  const webhookAt = Date.now();
   if (!WEBHOOK_SECRET) {
     return sendError(res, 503, 'Webhook secret is not configured');
   }
@@ -1059,22 +1605,10 @@ app.post('/api/bot-webhook', async (req, res) => {
     return res.json({ success: true, duplicate: true });
   }
 
-  if (messageId && pool && databaseConnected) {
-    try {
-      await pool.execute(
-        'INSERT INTO processed_messages (message_id, processed_at) VALUES (?, UTC_TIMESTAMP())',
-        [messageId]
-      );
-    } catch (error) {
-      if (error.code === 'ER_DUP_ENTRY') {
-        seenMessageIds.add(messageId);
-        return res.json({ success: true, duplicate: true });
-      }
-
-      console.error('[Webhook deduplication]', error.message);
-      return sendError(res, 500, 'Could not record webhook message');
-    }
-  }
+  // [SPEED FIX] No blocking DB dedup insert here anymore. Dedup is done
+  // in-memory (seenMessageIds, preloaded from DB on startup) — the DB
+  // insert now happens in the background AFTER the SSE broadcast, so the
+  // overlay is not delayed by a DB round-trip.
   // WORLD_EVENT_PATCH_V1 — world events ko tier/eggName wale check se pehle pakdo
   // [FIX] Pehle check karo ki payload me valid tier+egg hai ya nahi. Agar hai
   // to ye SPAWN hai, world event nahi — chahe uske text me "butterfly bloom"
@@ -1105,7 +1639,16 @@ app.post('/api/bot-webhook', async (req, res) => {
           seenMessageIds.add(messageId);
           if (seenMessageIds.size > 5000) seenMessageIds.delete(seenMessageIds.values().next().value);
         }
-        return res.json({ success: true, event: worldEvent });
+        console.log(`[WEBHOOK FAST] WORLD_EVENT ${worldEvent.name} broadcast in ${Date.now() - webhookAt}ms`);
+        res.json({ success: true, event: worldEvent });
+        // Background dedup persistence (fire-and-forget).
+        if (messageId && pool && databaseConnected) {
+          pool.execute(
+            'INSERT INTO processed_messages (message_id, processed_at) VALUES (?, UTC_TIMESTAMP())',
+            [messageId]
+          ).catch(e => { if (e.code !== 'ER_DUP_ENTRY') console.error('[Webhook dedup bg]', e.message); });
+        }
+        return;
       }
     }
   }
@@ -1116,17 +1659,6 @@ app.post('/api/bot-webhook', async (req, res) => {
   );
 
   if (!stockTier || !stockEggName) {
-    if (messageId && pool && databaseConnected) {
-      try {
-        await pool.execute(
-          'DELETE FROM processed_messages WHERE message_id = ?',
-          [messageId]
-        );
-      } catch (error) {
-        console.error('[Webhook deduplication cleanup]', error.message);
-      }
-    }
-
     return sendError(
       res,
       400,
@@ -1153,53 +1685,17 @@ app.post('/api/bot-webhook', async (req, res) => {
     new Date(spawnDate.getTime() + 300 * 1000)
   );
 
-  try {
-    await pool.execute(
-      `INSERT INTO stocks
-       (tier, egg_name, pet_name, pet_image_url, location_name,
-        spawned_at, expires_at, source_message_id,
-        created_at, updated_at)
-       VALUES (?, ?, ?, NULL, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())`,
-      [
-        stockTier,
-        stockEggName,
-        str(payload.petName || payload.pet_name || payload.pet) || null,
-        str(
-          payload.location ||
-          payload.spawnLocation ||
-          payload.spawn_location
-        ) || null,
-        spawnedAt,
-        expiresAt,
-        messageId || null
-      ]
-    );
-  } catch (error) {
-    if (error.code === 'ER_DUP_ENTRY') {
-      if (messageId) {
-        seenMessageIds.add(messageId);
-      }
-      return res.json({ success: true, duplicate: true });
+  // [SPEED FIX] Reserve the messageId in-memory NOW (sync, before any
+  // await) so a concurrent duplicate webhook can't slip through.
+  if (messageId) {
+    seenMessageIds.add(messageId);
+    if (seenMessageIds.size > 5000) {
+      seenMessageIds.delete(seenMessageIds.values().next().value);
     }
-
-    console.error('[Stock persistence]', error.message);
-
-    if (messageId && pool && databaseConnected) {
-      try {
-        await pool.execute(
-          'DELETE FROM processed_messages WHERE message_id = ?',
-          [messageId]
-        );
-      } catch (cleanupError) {
-        console.error(
-          '[Webhook deduplication cleanup]',
-          cleanupError.message
-        );
-      }
-    }
-
-    return sendError(res, 500, 'Could not save spawn stock');
   }
+
+  // 1) BROADCAST FIRST — the overlay gets the spawn immediately, without
+  // waiting for any DB round-trip.
   const result = publishSpawn({
     tier: payload.tier || payload.rarity,
     eggName: payload.eggName || payload.egg_name || payload.egg,
@@ -1219,32 +1715,64 @@ app.post('/api/bot-webhook', async (req, res) => {
   });
 
   if (!result.ok) {
-    if (messageId && pool && databaseConnected) {
-      try {
-        await pool.execute(
-          'DELETE FROM processed_messages WHERE message_id = ?',
-          [messageId]
-        );
-      } catch (error) {
-        console.error('[Webhook deduplication cleanup]', error.message);
-      }
-    }
-
+    if (messageId) seenMessageIds.delete(messageId);
     return sendError(res, 400, result.error);
   }
 
-  if (messageId) {
-    seenMessageIds.add(messageId);
+  console.log(
+    `[WEBHOOK FAST] ${result.event.tier} ${result.event.eggName} ` +
+    `broadcast in ${Date.now() - webhookAt}ms | messageId=${messageId || '-'}`
+  );
 
-    if (seenMessageIds.size > 5000) {
-      seenMessageIds.delete(seenMessageIds.values().next().value);
+  // 2) Respond immediately — don't wait for DB.
+  res.json({ success: true, event: result.event });
+
+  // 3) DB persistence in the background (fire-and-forget). The overlay
+  // already has the spawn; the DB is only for /api/schedule + dedup
+  // across restarts. Errors are logged, never fatal to the spawn.
+  (async () => {
+    if (!pool || !databaseConnected) return;
+    try {
+      if (messageId) {
+        try {
+          await pool.execute(
+            'INSERT INTO processed_messages (message_id, processed_at) VALUES (?, UTC_TIMESTAMP())',
+            [messageId]
+          );
+        } catch (e) {
+          // ER_DUP_ENTRY just means another instance already recorded it;
+          // the spawn was already broadcast, so ignore it.
+          if (e.code !== 'ER_DUP_ENTRY') console.error('[Webhook dedup bg]', e.message);
+        }
+      }
+      try {
+        await pool.execute(
+          `INSERT INTO stocks
+           (tier, egg_name, pet_name, pet_image_url, location_name,
+            spawned_at, expires_at, source_message_id,
+            created_at, updated_at)
+           VALUES (?, ?, ?, NULL, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())`,
+          [
+            stockTier,
+            stockEggName,
+            str(payload.petName || payload.pet_name || payload.pet) || null,
+            str(
+              payload.location ||
+              payload.spawnLocation ||
+              payload.spawn_location
+            ) || null,
+            spawnedAt,
+            expiresAt,
+            messageId || null
+          ]
+        );
+      } catch (e) {
+        if (e.code !== 'ER_DUP_ENTRY') console.error('[Stock persistence bg]', e.message);
+      }
+    } catch (e) {
+      console.error('[Webhook bg persist]', e.message);
     }
-  }
-
-  return res.json({
-    success: true,
-    event: result.event
-  });
+  })();
 });
 
 
@@ -1381,6 +1909,7 @@ async function start() {
     if (pool) {
       await checkDatabase();
       console.log(`[Database] Connected: ${databaseConnected}`);
+      await preloadSeenMessageIds();
     }
 
     const server = app.listen(PORT, '0.0.0.0', () => {
@@ -1398,6 +1927,13 @@ async function start() {
       if (!WEBHOOK_SECRET) {
         console.warn('[Security] WEBHOOK_SECRET is not configured');
       }
+    });
+
+    // [DISCORD MERGE] Start the embedded Discord bot (if configured). It
+    // runs alongside the HTTP server; a Discord login failure does NOT
+    // stop the backend (webhook mode still works).
+    startDiscordClient().catch(error => {
+      console.error('[Discord] Failed to start:', error.message);
     });
 
     function shutdown(signal) {
